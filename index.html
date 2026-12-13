@@ -27,6 +27,7 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   .hidden { display: none; }
   code { color: var(--text); }
+  .small { font-size: .9rem; margin: 1rem 0 0; }
 </style>
 </head>
 <body>
@@ -47,10 +48,11 @@
   </section>
 
   <section id="finding" class="hidden">
-    <h1>Finding your phone…</h1>
+    <h1 id="ready-title">Ready to cast</h1>
     <div class="spinner"></div>
-    <p id="why">Looking up its current address.</p>
-    <button id="go" class="hidden">Open TesDroid Auto</button>
+    <p id="why">On your phone, tap <b>Cast to car</b> in TesDroid Auto. This screen switches to it by itself.</p>
+    <button id="go" class="hidden">Open TesDroid Auto now</button>
+    <p class="small" id="last"></p>
     <button class="link" id="reset">Use a different phone</button>
   </section>
 </main>
@@ -98,39 +100,77 @@
   });
   $('#reset').addEventListener('click', () => { store.del('tdRelayId'); store.del('tdRelayCode'); id = code = null; setup(); });
 
-  let timer = 0;
-  async function find() {
-    show('finding');
-    clearTimeout(timer);
+  // ---------------------------------------------------------------- cast receiver
+  // The phone posts to ntfy.sh under its Phone ID: {"t":"addr",…} now and then while TesDroid runs,
+  // and {"t":"cast",…} when you tap "Cast to car". This page waits for a cast and then opens
+  // TesDroid; a recent address also enables the manual "Open TesDroid Auto now" button.
+  const topic = () => `https://ntfy.sh/tesdroid-${id.toLowerCase()}`;
+  const okIp4 = v => typeof v === 'string' && /^\d{1,3}(\.\d{1,3}){3}$/.test(v);
+  const okIp6 = v => typeof v === 'string' && /^[0-9a-f:]+$/i.test(v) && v.includes(':');
+  const okTls = v => typeof v === 'string' && /^\d{1,3}(-\d{1,3}){3}\.local-ip\.sh$/.test(v);
+
+  function targetFor(a) {
+    if (!a || !(okIp4(a.ip) || okIp6(a.ip6))) return null;
+    // Prefer the phone's public IPv6 on the hotspot (works in the Tesla), then HTTPS on the
+    // car-link address, then plain HTTP.
+    const base = okIp6(a.ip6) ? `http://[${a.ip6}]:${a.port || 8080}`
+      : okTls(a.tlsHost) ? `https://${a.tlsHost}:${a.tlsPort || 8443}` : `http://${a.ip}:${a.port || 8080}`;
+    return base + `/?code=${encodeURIComponent(code)}`;
+  }
+  function parse(ev) { try { return ev && ev.message ? JSON.parse(ev.message) : null; } catch (e) { return null; } }
+
+  let opened = false;
+  function open(target) {
+    if (opened || !target) return;
+    opened = true;
+    $('#ready-title').textContent = 'Opening TesDroid Auto…';
+    if (dry) { $('#why').textContent = 'Would open: ' + target; return; }
+    location.replace(target);
+  }
+
+  function noteAddress(a, when) {
+    const t = targetFor(a); if (!t) return;
+    const go = $('#go');
+    go.classList.remove('hidden');
+    go.onclick = () => open(t);
+    const mins = Math.max(0, Math.round((Date.now() / 1000 - when) / 60));
+    $('#last').textContent = `Phone last seen ${mins < 1 ? 'just now' : mins + ' min ago'}.`;
+  }
+
+  function handle(ev, live) {
+    if (!ev || ev.event !== 'message') return;
+    const a = parse(ev); if (!a) return;
+    const age = Date.now() / 1000 - (ev.time || 0);
+    // A cast opens TesDroid if it's happening now (live) or was sent in the last 2 minutes.
+    if (a.t === 'cast' && (live || age < 120)) return open(targetFor(a));
+    noteAddress(a, ev.time || Date.now() / 1000);
+  }
+
+  let lastId = null;
+  async function poll() {
     try {
-      const r = await fetch(`https://ntfy.sh/tesdroid-${id.toLowerCase()}/json?poll=1&since=latest`, { cache: 'no-store' });
+      const r = await fetch(`${topic()}/json?poll=1&since=${lastId || 'latest'}`, { cache: 'no-store' });
       if (!r.ok) throw new Error('lookup ' + r.status);
-      const lines = (await r.text()).trim().split('\n').filter(Boolean);
-      const last = lines.length ? JSON.parse(lines[lines.length - 1]) : null;
-      const addr = last && last.message ? JSON.parse(last.message) : null;
-      if (!addr || !/^\d{1,3}(\.\d{1,3}){3}$/.test(addr.ip)) {
-        $('#why').innerHTML = 'Your phone hasn’t shared its address yet. On the phone, turn on <b>Easy address</b> and press <b>Start</b> in TesDroid Auto. Make sure the phone has mobile data.<br><br>Trying again…';
-        timer = setTimeout(find, 4000);
-        return;
-      }
-      // Prefer the phone's public IPv6 on the hotspot (no VPN needed, works in the Tesla), then
-      // HTTPS on the car-link address, then plain HTTP.
-      const v6 = typeof addr.ip6 === 'string' && /^[0-9a-f:]+$/i.test(addr.ip6) && addr.ip6.includes(':');
-      const tls = typeof addr.tlsHost === 'string' && /^\d{1,3}(-\d{1,3}){3}\.local-ip\.sh$/.test(addr.tlsHost);
-      const base = v6 ? `http://[${addr.ip6}]:${addr.port || 8080}`
-        : tls ? `https://${addr.tlsHost}:${addr.tlsPort || 8443}` : `http://${addr.ip}:${addr.port || 8080}`;
-      const target = base + `/?code=${encodeURIComponent(code)}`;
-      $('#why').textContent = 'Found it. Opening TesDroid Auto…';
-      const go = $('#go');
-      go.classList.remove('hidden');
-      go.onclick = () => location.assign(target);
-      if (dry) { $('#why').textContent = 'Would open: ' + target; return; }
-      location.replace(target);
+      const lines = (await r.text()).trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+      lines.forEach(ev => { handle(ev, lastId !== null); lastId = ev.id || lastId; });
+      if (lastId === null) lastId = 'latest';
+      $('#why').innerHTML = 'On your phone, tap <b>Cast to car</b> in TesDroid Auto. This screen switches to it by itself.';
     } catch (e) {
-      $('#why').textContent = 'Can’t reach the lookup service right now (the car needs internet). Trying again…';
-      timer = setTimeout(find, 4000);
+      $('#why').textContent = 'Can’t reach the cast service right now (the car needs internet). Retrying…';
     }
   }
+
+  function listen() {
+    show('finding');
+    poll();
+    // Live updates; polling every few seconds as a backup in case the stream is blocked.
+    try {
+      const es = new EventSource(`${topic()}/sse`);
+      es.onmessage = m => { try { const ev = JSON.parse(m.data); ev.event = ev.event || 'message'; handle(ev, true); if (ev.id) lastId = ev.id; } catch (e) {} };
+    } catch (e) {}
+    setInterval(() => { if (!opened) poll(); }, 5000);
+  }
+  const find = listen;
 
   if (id && code) find(); else setup();
 })();
